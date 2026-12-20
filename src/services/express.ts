@@ -1,9 +1,8 @@
 import cookieParser from 'cookie-parser';
-import express from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import { requestLogger } from '../middleware/request-logger';
 import http from 'http';
-import expressOasGenerator from 'express-oas-generator';
 import '../config';
 import HttpError from '../utils/error';
 import { AddressInfo } from 'net';
@@ -70,7 +69,6 @@ class ExpressApp {
   }
 
   public listen() {
-    expressOasGenerator.handleRequests();
     const port = Number(this.app.get('port'));
     const server = this.app.listen(port);
     server.on('error', onError(port));
@@ -87,7 +85,6 @@ class ExpressApp {
       optionsSuccessStatus: 204
     };
 
-    expressOasGenerator.handleResponses(this.app, {} as any);
     this.app.use(requestLogger);
     this.app.use(cors(corsOptions));
     this.app.use(
@@ -99,6 +96,13 @@ class ExpressApp {
       })
     );
     this.app.use(express.urlencoded({ limit: '50mb', extended: false }));
+    // Express 5 (body-parser 2.x) no longer initializes req.body to {},
+    // so bodyless requests would leave it undefined. Keep the Express-4
+    // contract where downstream code always sees an object.
+    this.app.use((req: Request, _res: Response, next: NextFunction) => {
+      req.body ??= {};
+      next();
+    });
     this.app.use(cookieParser());
     this.app.use(this.routePrefix, this.appRoutes);
   }
@@ -109,12 +113,15 @@ class ExpressApp {
 
       return res.status(err.status).json({ message: err.message });
     });
-    // error handler
-    this.app.use((err: any, _, res: any) => {
-      return res
-        .status(err.status || 500)
-        .send({ message: 'Something went wrong' });
-    });
+    // error handler (arity 4: Express only treats a middleware as an error
+    // handler when it declares all four arguments)
+    this.app.use(
+      (err: any, _req: Request, res: Response, _next: NextFunction) => {
+        return res
+          .status(err.status || 500)
+          .send({ message: 'Something went wrong' });
+      }
+    );
   }
 }
 
