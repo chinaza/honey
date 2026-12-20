@@ -3,7 +3,7 @@ import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import { requestLogger } from '../middleware/request-logger';
 import http from 'http';
-import '../config';
+import Config from '../config';
 import HttpError from '../utils/error';
 import { AddressInfo } from 'net';
 import { Metadata } from '../interfaces/express';
@@ -114,12 +114,17 @@ class ExpressApp {
       return res.status(err.status).json({ message: err.message });
     });
     // error handler (arity 4: Express only treats a middleware as an error
-    // handler when it declares all four arguments)
+    // handler when it declares all four arguments). The error is always
+    // logged; outside production the real message is returned for
+    // debuggability, while production gets the static message so internal
+    // details (SQL, connection targets) are not exposed to clients.
     this.app.use(
       (err: any, _req: Request, res: Response, _next: NextFunction) => {
-        return res
-          .status(err.status || 500)
-          .send({ message: 'Something went wrong' });
+        console.error(err);
+        const message = Config.isLive
+          ? 'Something went wrong'
+          : err?.message || String(err) || 'Something went wrong';
+        return res.status(err?.status || 500).send({ message });
       }
     );
   }

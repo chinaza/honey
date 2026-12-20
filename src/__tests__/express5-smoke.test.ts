@@ -179,8 +179,36 @@ describe('Express 5 smoke', () => {
   });
 
   it('answers unhandled route errors with JSON from the arity-4 error handler', async () => {
-    const res = await fetch(`${baseUrl}/api/boom`);
-    expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ message: 'Something went wrong' });
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await fetch(`${baseUrl}/api/boom`);
+      expect(res.status).toBe(500);
+      // Outside production the real message is returned for debuggability.
+      expect(await res.json()).toEqual({ message: 'boom' });
+      // The error is always logged to the console.
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0][0]).toBeInstanceOf(Error);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('returns the static message in production', async () => {
+    const previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await fetch(`${baseUrl}/api/boom`);
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({ message: 'Something went wrong' });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      if (previousNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = previousNodeEnv;
+      }
+    }
   });
 });
