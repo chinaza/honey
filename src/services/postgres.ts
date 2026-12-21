@@ -2,11 +2,14 @@ import config from '../config';
 import {
   generateCreateQuery,
   generateDeleteQuery,
+  generateKeysetReadQuery,
   generateReadQuery,
   generateUpdateQuery,
   generateUpsertQuery,
-  nestResults
+  nestResults,
+  NESTED_DELIMITER
 } from '../utils/postgres';
+import { deriveCursor, CursorValue } from '../utils/cursor';
 import { QueryTypes } from 'sequelize';
 import { Filter, UpdateOpParam, Join } from '../shared/interface';
 import { ResolvedOrGroup } from '../utils/formatter';
@@ -42,6 +45,89 @@ export default class Postgres {
     }
 
     return result;
+  }
+
+  /**
+   * Cursor-based (keyset) read. Fetches `limit + 1` rows to detect whether
+   * more pages exist, derives the next cursor from the last raw row, nests
+   * joined results, then strips internally selected key columns from the
+   * output. The existing offset `read` is untouched.
+   */
+  public async readKeyset(
+    table: string,
+    fields: string[],
+    keyset: { cursorValues?: CursorValue[]; limit: number },
+    format?: { sort: 'ASC' | 'DESC'; sortField: string },
+    filter?: Filter,
+    joins?: Join[],
+    resolvedOrGroup?: ResolvedOrGroup
+  ): Promise<{
+    data: Record<string, any>[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
+    const { query, replacements, keyColumns, internalColumns } =
+      generateKeysetReadQuery(
+        table,
+        fields,
+        keyset,
+        format,
+        filter,
+        joins,
+        resolvedOrGroup
+      );
+
+    const result: any[] = await config.db.query(query, {
+      type: QueryTypes.SELECT,
+      raw: true,
+      replacements: [...replacements]
+    });
+
+    // One extra row was fetched to detect more pages; trim it back.
+    const hasMore = result.length > keyset.limit;
+    const rows = hasMore ? result.slice(0, keyset.limit) : result;
+
+    // Derive the cursor from the raw last row, before nesting or any user
+    // transformation can change it. The final page carries no next cursor:
+    // clients stop on hasMore === false.
+    const nextCursor =
+      hasMore && rows.length
+        ? deriveCursor(rows[rows.length - 1], keyColumns)
+        : null;
+
+    // Alias key columns (internally selected joined sort fields) are
+    // excluded from nestResults' grouping key, so they can be stripped from
+    // the raw rows before nesting — after nesting they would already be
+    // folded into nested objects and leak into the response.
+    const stripBeforeNest = internalColumns.filter((column) =>
+      column.includes(NESTED_DELIMITER)
+    );
+    if (stripBeforeNest.length) {
+      rows.forEach((row) => {
+        stripBeforeNest.forEach((column) => delete row[column]);
+      });
+    }
+
+    // Main-table internal key columns are stripped AFTER nesting:
+    // nestResults groups by all main-table columns present in the raw rows,
+    // so stripping them earlier could merge distinct records that share all
+    // user-facing field values.
+    const stripAfterNest = internalColumns.filter(
+      (column) => !column.includes(NESTED_DELIMITER)
+    );
+
+    const data: Record<string, any>[] = joins?.length
+      ? nestResults(rows, joins)
+      : rows;
+
+    // Strip only internally selected key columns; user-selected ones stay.
+    if (stripAfterNest.length) {
+      data.forEach((record) => {
+        stripAfterNest.forEach((column) => delete record[column]);
+      });
+    }
+
+    return { data, nextCursor, hasMore };
   }
 
   public async query(query: string, replacements: any[]) {

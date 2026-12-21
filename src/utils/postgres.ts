@@ -7,6 +7,7 @@ import {
   ResolvedOrGroup
 } from './formatter';
 import { getKnex } from './db';
+import { CursorValue, InvalidCursorError } from './cursor';
 
 export const NESTED_DELIMITER = '__hj__';
 
@@ -195,19 +196,16 @@ export const generateCreateQuery = (
   return { query, replacements };
 };
 
-export const generateReadQuery = (
-  table: string,
+/**
+ * Maps requested fields to their SELECT expressions, aliasing dotted
+ * `table.column` fields that reference a join so joined values come back
+ * under a namespaced key (`table__hj__column`).
+ */
+export const formatSelectFields = (
   fields: string[],
-  filter?: Filter,
-  paginate?: { page: number; limit: number },
-  format?: { sort: 'ASC' | 'DESC'; sortField: string },
-  joins?: Join[],
-  resolvedOrGroup?: ResolvedOrGroup
-) => {
-  const knex = getKnex();
-
-  // Handle field aliasing for joins
-  const formattedFields = fields.map((field) => {
+  joins?: Join[]
+): string[] =>
+  fields.map((field) => {
     if (field.includes('.')) {
       const [tableName, fieldName] = field.split('.');
       // Check if the table is part of a join
@@ -220,6 +218,61 @@ export const generateReadQuery = (
     }
     return field;
   });
+
+/**
+ * Applies join configurations to a knex query builder.
+ */
+export const applyJoins = (
+  q: Knex.QueryBuilder,
+  joins: Join[]
+): Knex.QueryBuilder => {
+  const knex = getKnex();
+  joins.forEach((join) => {
+    const joinTable = join.alias
+      ? `${join.table} as ${join.alias}`
+      : join.table;
+    const joinType = join.type || 'inner';
+    const operator = join.on.operator || '=';
+
+    switch (joinType) {
+      case 'left':
+        q.leftJoin(joinTable, join.on.left, operator, join.on.right);
+        break;
+      case 'right':
+        q.rightJoin(joinTable, join.on.left, operator, join.on.right);
+        break;
+      case 'full':
+        q.fullOuterJoin(joinTable, join.on.left, operator, join.on.right);
+        break;
+      case 'cross':
+        q.crossJoin(
+          join.alias
+            ? knex.raw('?? as ??', [join.table, join.alias])
+            : knex.raw('??', [join.table])
+        );
+        break;
+      case 'inner':
+      default:
+        q.innerJoin(joinTable, join.on.left, operator, join.on.right);
+        break;
+    }
+  });
+  return q;
+};
+
+export const generateReadQuery = (
+  table: string,
+  fields: string[],
+  filter?: Filter,
+  paginate?: { page: number; limit: number },
+  format?: { sort: 'ASC' | 'DESC'; sortField: string },
+  joins?: Join[],
+  resolvedOrGroup?: ResolvedOrGroup
+) => {
+  const knex = getKnex();
+
+  // Handle field aliasing for joins
+  const formattedFields = formatSelectFields(fields, joins);
 
   let q = knex(table).select(formattedFields);
 
@@ -257,36 +310,7 @@ export const generateReadQuery = (
 
   // Apply joins
   if (joins && joins.length > 0) {
-    joins.forEach((join) => {
-      const joinTable = join.alias
-        ? `${join.table} as ${join.alias}`
-        : join.table;
-      const joinType = join.type || 'inner';
-      const operator = join.on.operator || '=';
-
-      switch (joinType) {
-        case 'left':
-          q.leftJoin(joinTable, join.on.left, operator, join.on.right);
-          break;
-        case 'right':
-          q.rightJoin(joinTable, join.on.left, operator, join.on.right);
-          break;
-        case 'full':
-          q.fullOuterJoin(joinTable, join.on.left, operator, join.on.right);
-          break;
-        case 'cross':
-          q.crossJoin(
-            join.alias
-              ? knex.raw('?? as ??', [join.table, join.alias])
-              : knex.raw('??', [join.table])
-          );
-          break;
-        case 'inner':
-        default:
-          q.innerJoin(joinTable, join.on.left, operator, join.on.right);
-          break;
-      }
-    });
+    applyJoins(q, joins);
   }
 
   // Apply filters
@@ -312,6 +336,147 @@ export const generateReadQuery = (
   const { sql: query, bindings: replacements } = q.toSQL();
 
   return { query, replacements };
+};
+
+export interface KeysetQuery {
+  /** Decoded cursor key values in ORDER BY order; omit for the first page */
+  cursorValues?: CursorValue[];
+  /** Page size; one extra row is fetched to detect whether more pages exist */
+  limit: number;
+}
+
+/**
+ * Builds a keyset (cursor) paginated read query.
+ *
+ * Unlike generateReadQuery this never emits OFFSET or COUNT(*): the position
+ * is expressed as a WHERE predicate over the sort key of the last returned
+ * row, which keeps deep pages fast. One extra row (limit + 1) is selected so
+ * the caller can detect whether more pages exist.
+ *
+ * Keyset pagination requires a deterministic order. The configured format
+ * wins; otherwise the query falls back to `id ASC`. When the sort column is
+ * not the id itself, the main table's id is appended as a tie-breaker so
+ * rows sharing a sort value cannot be skipped or duplicated across pages.
+ */
+export const generateKeysetReadQuery = (
+  table: string,
+  fields: string[],
+  keyset: KeysetQuery,
+  format?: { sort: 'ASC' | 'DESC'; sortField: string },
+  filter?: Filter,
+  joins?: Join[],
+  resolvedOrGroup?: ResolvedOrGroup
+) => {
+  const knex = getKnex();
+
+  // Keyset pagination needs a deterministic order. The configured format
+  // wins; otherwise fall back to a deterministic id ASC.
+  const sortField = format?.sortField || 'id';
+  const sort = format?.sort || 'ASC';
+
+  const sortTable = sortField.includes('.') ? sortField.split('.')[0] : '';
+  const sortName = sortField.includes('.')
+    ? sortField.split('.')[1]
+    : sortField;
+  const sortJoin = sortTable
+    ? joins?.find((j) => j.table === sortTable || j.alias === sortTable)
+    : undefined;
+  // Row key under which the sort column's value comes back: dotted fields
+  // referencing a join are aliased like selected join fields; anything else
+  // keeps the column name.
+  const sortKeyColumn = sortTable
+    ? sortJoin
+      ? `${sortTable}${NESTED_DELIMITER}${sortName}`
+      : sortName
+    : sortField;
+  // The tie-breaker is only needed when the sort column is not the id itself.
+  const sortsById =
+    (!sortTable && sortField === 'id') ||
+    (sortTable === table && sortName === 'id');
+  const hasTieBreaker = !sortsById;
+  // The main table's id, qualified to avoid SQL ambiguity when joins bring
+  // in their own id column.
+  const idColumnRef = `${table}.id`;
+
+  const compareOp = sort === 'ASC' ? '>' : '<';
+
+  // SELECT list: requested fields plus any internally needed key columns.
+  const select: (string | Knex.Raw)[] = [...formatSelectFields(fields, joins)];
+  const keyColumns: string[] = [sortKeyColumn];
+  const internalColumns: string[] = [];
+
+  // The sort column must be selected for cursor derivation, even when the
+  // caller did not request it in `fields`.
+  if (!fields.includes(sortField)) {
+    select.push(
+      sortTable && sortJoin ? `${sortField} as ${sortKeyColumn}` : sortField
+    );
+    internalColumns.push(sortKeyColumn);
+  }
+
+  if (hasTieBreaker) {
+    keyColumns.push('id');
+    if (!fields.includes('id')) {
+      // Qualified with the table name to avoid SQL ambiguity when joins
+      // bring in their own id column (dotted ?? binding renders as
+      // "table"."id").
+      select.push(knex.raw('?? as ??', [`${table}.id`, 'id']));
+      internalColumns.push('id');
+    }
+  }
+
+  let q = knex(table).select(select);
+
+  // Apply joins
+  if (joins && joins.length > 0) {
+    applyJoins(q, joins);
+  }
+
+  // Apply filters
+  if (filter) {
+    q = applyFilter(q, filter);
+  }
+
+  // Apply resolved preset OR group (additive — only when a preset is active)
+  if (resolvedOrGroup) {
+    q = applyResolvedOrGroup(q, resolvedOrGroup);
+  }
+
+  // Deterministic order: the sort column, then the id tie-breaker.
+  const sortRef = sortsById ? idColumnRef : sortField;
+  q.orderBy(sortRef, sort);
+  if (hasTieBreaker) {
+    q.orderBy(idColumnRef, sort);
+  }
+
+  // Keyset predicate over the decoded cursor, fully parameterized.
+  const { cursorValues } = keyset;
+  if (cursorValues) {
+    const expectedLength = hasTieBreaker ? 2 : 1;
+    if (cursorValues.length !== expectedLength) {
+      throw new InvalidCursorError();
+    }
+    const [cursorSortValue, cursorIdValue] = cursorValues;
+    if (hasTieBreaker) {
+      q.where((qb) => {
+        qb.where(sortField, compareOp, cursorSortValue).orWhere((w) =>
+          w
+            .where(sortField, '=', cursorSortValue)
+            .where(idColumnRef, compareOp, cursorIdValue)
+        );
+      });
+    } else {
+      // Sorting by id: the key tuple carries the id as its first value.
+      q.where(idColumnRef, compareOp, cursorSortValue);
+    }
+  }
+
+  // One extra row so the caller can detect whether more pages exist.
+  q.limit(keyset.limit + 1);
+
+  const { sql: query, bindings: replacements } = q.toSQL();
+
+  return { query, replacements, keyColumns, internalColumns };
 };
 export const generateUpdateQuery = (
   table: string,

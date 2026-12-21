@@ -109,6 +109,8 @@ export type IGet = CrudParams & {
   shouldErrorOnNotFound?: boolean;
   /** Named filter presets supporting OR/AND logic via ?preset= query param */
   filterPresets?: FilterPresets;
+  /** Serve cursor-based (keyset) pagination via ?cursor= instead of ?page= offset pagination */
+  cursorPagination?: boolean;
 };
 
 export type IGetById = CrudParams & {
@@ -168,6 +170,8 @@ export interface GetByQueryControllerParams extends ControllerParams {
   shouldErrorOnNotFound?: boolean;
   /** Named filter presets supporting OR/AND logic via ?preset= query param */
   filterPresets?: FilterPresets;
+  /** Serve cursor-based (keyset) pagination via ?cursor= instead of ?page= offset pagination */
+  cursorPagination?: boolean;
 }
 
 export interface GetByIdControllerParams extends ControllerParams {

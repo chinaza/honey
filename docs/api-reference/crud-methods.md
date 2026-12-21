@@ -49,6 +49,7 @@ All CRUD methods share these common options (where applicable):
 | `joins` | `Join[]` | No | SQL joins |
 | `filterPresets` | `Record<string, FilterPreset>` | No | Named presets |
 | `shouldErrorOnNotFound` | `boolean` | No | Default: `true` |
+| `cursorPagination` | `boolean` | No | Serve cursor-based (keyset) pagination via `?cursor=` instead of `?page=` offset pagination |
 
 ### `honey.getById()`
 
