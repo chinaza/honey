@@ -77,6 +77,18 @@ export function getByQueryController({
 }: GetByQueryControllerParams): Controller {
   return async function (req: Request, res: Response, next: NextFunction) {
     try {
+      const filter =
+        filterQuery && formatReadFilter(req.query, filterQuery, req);
+
+      // Resolve optional ?preset= query param — additive, does not touch filter
+      const presetName =
+        typeof req.query.preset === 'string' ? req.query.preset : undefined;
+      const resolvedOrGroup = resolveFilterPreset(
+        presetName,
+        filterPresets,
+        req.query as Record<string, unknown>
+      );
+
       if (cursorPagination) {
         const limit = Number(req.query.limit) || 10;
         const cursorParam = req.query.cursor;
@@ -92,17 +104,6 @@ export function getByQueryController({
             throw new HttpError('Invalid cursor', 400);
           }
         }
-
-        const filter =
-          filterQuery && formatReadFilter(req.query, filterQuery, req);
-
-        const presetName =
-          typeof req.query.preset === 'string' ? req.query.preset : undefined;
-        const resolvedOrGroup = resolveFilterPreset(
-          presetName,
-          filterPresets,
-          req.query as Record<string, unknown>
-        );
 
         const {
           data: keysetData,
@@ -144,18 +145,6 @@ export function getByQueryController({
       const limit = Number(req.query.limit);
       const paginate =
         limit || page ? { page: page || 1, limit: limit || 10 } : undefined;
-
-      const filter =
-        filterQuery && formatReadFilter(req.query, filterQuery, req);
-
-      // Resolve optional ?preset= query param — additive, does not touch filter
-      const presetName =
-        typeof req.query.preset === 'string' ? req.query.preset : undefined;
-      const resolvedOrGroup = resolveFilterPreset(
-        presetName,
-        filterPresets,
-        req.query as Record<string, unknown>
-      );
 
       let data: Record<string, any>[] = await db.read(
         resource,
