@@ -163,7 +163,8 @@ export default class Honey {
     table,
     joins,
     shouldErrorOnNotFound = true,
-    filterPresets
+    filterPresets,
+    cursorPagination
   }: IGet) {
     const path = pathOverride || `/${resource}`;
     resource = table || resource;
@@ -178,7 +179,8 @@ export default class Honey {
       processErrorResponse,
       joins,
       shouldErrorOnNotFound,
-      filterPresets
+      filterPresets,
+      cursorPagination
     });
     this.crud({
       method: methodOverride || 'get',
